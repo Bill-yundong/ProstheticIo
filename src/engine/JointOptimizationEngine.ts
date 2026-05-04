@@ -8,12 +8,14 @@ import type {
 import OptimizationWorker from '../workers/jointOptimization.worker?worker';
 
 type OptimizationCallback = (result: OptimizationResult) => void;
+type ErrorCallback = (error: Error) => void;
 type ProgressCallback = (progress: { iteration: number; bestFitness: number; currentState: JointState }) => void;
 
 export class JointOptimizationEngine {
   private worker: Worker | null = null;
   private isOptimizing: boolean = false;
   private onResult: OptimizationCallback | null = null;
+  private onError: ErrorCallback | null = null;
   private onProgress: ProgressCallback | null = null;
 
   constructor() {
@@ -27,7 +29,11 @@ export class JointOptimizationEngine {
     onProgress?: ProgressCallback
   ): Promise<OptimizationResult> {
     if (this.isOptimizing) {
-      return Promise.reject(new Error('Optimization already in progress'));
+      return Promise.reject(new Error('优化已在进行中'));
+    }
+
+    if (forceData.length === 0) {
+      return Promise.reject(new Error('没有步态数据可用于优化'));
     }
 
     this.isOptimizing = true;
@@ -38,16 +44,29 @@ export class JointOptimizationEngine {
 
     if (this.worker) {
       this.worker.terminate();
+      this.worker = null;
     }
 
-    this.worker = new OptimizationWorker();
+    try {
+      this.worker = new OptimizationWorker();
+    } catch (error) {
+      this.isOptimizing = false;
+      return Promise.reject(new Error('无法创建优化引擎: ' + (error as Error).message));
+    }
     
     this.setupWorkerListeners();
 
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       this.onResult = (result: OptimizationResult) => {
         this.isOptimizing = false;
+        this.cleanup();
         resolve(result);
+      };
+
+      this.onError = (error: Error) => {
+        this.isOptimizing = false;
+        this.cleanup();
+        reject(error);
       };
 
       const message = {
@@ -68,7 +87,13 @@ export class JointOptimizationEngine {
         }
       };
 
-      this.worker?.postMessage(message);
+      try {
+        this.worker?.postMessage(message);
+      } catch (error) {
+        this.isOptimizing = false;
+        this.cleanup();
+        reject(new Error('发送优化消息失败: ' + (error as Error).message));
+      }
     });
   }
 
@@ -81,35 +106,66 @@ export class JointOptimizationEngine {
       switch (message.type) {
         case 'progress':
           if (this.onProgress) {
-            this.onProgress(message.data);
+            try {
+              this.onProgress(message.data);
+            } catch (error) {
+              console.error('Progress callback error:', error);
+            }
           }
           break;
         case 'result':
           if (this.onResult) {
             this.onResult(message.data);
           }
-          this.cleanup();
           break;
         case 'error':
           console.error('Optimization error:', message.data);
-          this.cleanup();
+          if (this.onError) {
+            this.onError(new Error(message.data || '优化过程出错'));
+          } else {
+            this.isOptimizing = false;
+            this.cleanup();
+          }
+          break;
+        case 'cancelled':
+          if (this.onError) {
+            this.onError(new Error('优化已取消'));
+          } else {
+            this.isOptimizing = false;
+            this.cleanup();
+          }
           break;
       }
     };
 
-    this.worker.onerror = (error) => {
-      console.error('Worker error:', error);
-      this.isOptimizing = false;
-      this.cleanup();
+    this.worker.onerror = (errorEvent) => {
+      console.error('Worker error:', errorEvent);
+      const errorMsg = errorEvent.message || `Worker 错误 (行 ${errorEvent.lineno})`;
+      if (this.onError) {
+        this.onError(new Error(errorMsg));
+      } else {
+        this.isOptimizing = false;
+        this.cleanup();
+      }
     };
   }
 
   public cancelOptimization(): void {
-    if (!this.isOptimizing || !this.worker) return;
+    if (!this.isOptimizing) return;
     
-    this.worker.postMessage({
-      type: 'cancel'
-    });
+    if (this.worker) {
+      try {
+        this.worker.postMessage({
+          type: 'cancel'
+        });
+      } catch (error) {
+        console.error('Cancel message error:', error);
+      }
+    }
+    
+    if (this.onError) {
+      this.onError(new Error('优化已取消'));
+    }
     
     this.isOptimizing = false;
     this.cleanup();
@@ -117,10 +173,16 @@ export class JointOptimizationEngine {
 
   private cleanup(): void {
     if (this.worker) {
-      this.worker.terminate();
+      try {
+        this.worker.terminate();
+      } catch (error) {
+        console.error('Worker termination error:', error);
+      }
       this.worker = null;
     }
     this.isOptimizing = false;
+    this.onResult = null;
+    this.onError = null;
   }
 
   public getIsOptimizing(): boolean {
@@ -129,7 +191,6 @@ export class JointOptimizationEngine {
 
   public dispose(): void {
     this.cancelOptimization();
-    this.onResult = null;
     this.onProgress = null;
   }
 }
